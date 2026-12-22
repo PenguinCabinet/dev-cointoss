@@ -29,15 +29,15 @@ static void stop_worker(int signal_number)
 
 static int publish(const char *clip, char *destination)
 {
-    static int64_t last_ms;
+    static int64_t last_us;
     struct timespec now;
     if (clock_gettime(CLOCK_REALTIME, &now) < 0)
         return -1;
-    int64_t ms = now.tv_sec * INT64_C(1000) + now.tv_nsec / 1000000;
-    if (ms <= last_ms)
-        ms = last_ms + 1;
-    for (; !stopping; ms++) {
-        time_t seconds = (time_t)(ms / 1000);
+    int64_t us = now.tv_sec * INT64_C(1000000) + now.tv_nsec / 1000;
+    if (us <= last_us)
+        us = last_us + 1;
+    for (; !stopping; us++) {
+        time_t seconds = (time_t)(us / 1000000);
         struct tm local;
         char stamp[32];
         if (!localtime_r(&seconds, &local) ||
@@ -45,9 +45,11 @@ static int publish(const char *clip, char *destination)
             errno = EOVERFLOW;
             return -1;
         }
-        snprintf(destination, PATH_SIZE, LOG_DIR "/%s-%03d.mp4", stamp, (int)(ms % 1000));
+        int fraction = (int)(us % 1000000);
+        snprintf(destination, PATH_SIZE, LOG_DIR "/%s-%03d-%03d.mp4",
+                 stamp, fraction / 1000, fraction % 1000);
         if (link(clip, destination) == 0) {
-            last_ms = ms;
+            last_us = us;
             return 0;
         }
         if (errno != EEXIST)

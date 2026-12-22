@@ -5,7 +5,7 @@ Linux のキャラクターデバイスから、コイントス8回につき1バ
 | デバイス | 動作 |
 | --- | --- |
 | `/dev/cointoss` | 8回分のコイントスを1バイトにして返す |
-| `/dev/cointoss-with-video` | 1バイトにつき8本の動画を、トスの順に `/var/log/cointoss/YYYY-MM-DD-HH-MM-SS-mmm.mp4` へ保存してから結果を返す（既定では root のみ） |
+| `/dev/cointoss-with-video` | 1バイトにつき8本の動画を、トスの順に `/var/log/cointoss/YYYY-MM-DD-HH-MM-SS-mmm-uuu.mp4` へ保存してから結果を返す（既定では root のみ） |
 
 C の剛体シミュレーションで、打ち出し、回転、重力、地面との衝突と摩擦を計算します。乱数は打ち出し条件のばらつきにだけ使い、地面に接して静止したコインの法線から表裏を決めます。動画は同じ軌跡と `coin_model.h` に埋め込んだ Blender メッシュを使って CPU で描画し、FFmpeg で MP4 に変換します。Python、Bullet、Blender、GUI、GPU、Windows は実行時に不要です。`cointoss.blend` と `coin-mesh.json` はモデルの原本と書き出しデータであり、実行時には読み込みません。
 

@@ -7,7 +7,7 @@ A Linux device that generates random numbers by performing an actual coin toss u
 | Device | Action |
 | --- | --- |
 | `/dev/cointoss` | Return the results of 8 coin tosses, packed into a single byte. |
-| `/dev/cointoss-with-video` |For each byte, save 8 videos—corresponding to the sequence of tosses—to `/var/log/cointoss/YYYY-MM-DD-HH-MM-SS-mmm.mp4` before returning the result (by default, accessible only by root).|
+| `/dev/cointoss-with-video` |For each byte, save 8 videos—corresponding to the sequence of tosses—to `/var/log/cointoss/YYYY-MM-DD-HH-MM-SS-mmm-uuu.mp4` before returning the result (by default, accessible only by root).|
 
 ## Build
 
