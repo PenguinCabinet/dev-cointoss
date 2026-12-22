@@ -13,7 +13,7 @@ all: module
 module: cointoss-worker
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)" modules
 
-cointoss-worker: worker.c physics.c video.c simulation.h coin_model.h
+cointoss-worker: worker.c physics.c video.c simulation.h coin_model.h worker_protocol.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -static -s -o $@ worker.c physics.c video.c $(LDFLAGS) -lm
 
 clean:

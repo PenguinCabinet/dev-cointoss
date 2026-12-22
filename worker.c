@@ -1,6 +1,7 @@
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "simulation.h"
+#include "worker_protocol.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -10,6 +11,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -89,6 +92,12 @@ static int toss_byte(int video, const char *encoder)
         }
     }
     if (video) {
+        int log_lock = -1;
+        if (!error) {
+            log_lock = open(LOG_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (log_lock < 0 || flock(log_lock, LOCK_EX) < 0)
+                error = errno;
+        }
         while (!error && count < TOSSES) {
             if (publish(clips[count], published[count]) < 0)
                 error = errno;
@@ -98,6 +107,8 @@ static int toss_byte(int video, const char *encoder)
         if (error)
             while (count)
                 unlink(published[--count]);
+        if (log_lock >= 0)
+            close(log_lock);
         for (size_t i = 0; i < TOSSES && clips[i][0]; i++)
             unlink(clips[i]);
         rmdir(directory);
@@ -123,13 +134,13 @@ int main(int argc, char **argv)
         return 2;
 
     int video = argv[1][0] == '1';
-    int root_fd = descriptor(argv[2]), inherited_result = descriptor(argv[3]);
-    if (root_fd < 0 || inherited_result < 0 || root_fd == inherited_result)
+    int root_fd = descriptor(argv[2]), inherited_channel = descriptor(argv[3]);
+    if (root_fd < 0 || inherited_channel < 0 || root_fd == inherited_channel)
         return 2;
-    int result_fd = fcntl(inherited_result, F_DUPFD_CLOEXEC, 3);
-    if (result_fd < 0)
+    int channel = fcntl(inherited_channel, F_DUPFD_CLOEXEC, 3);
+    if (channel < 0)
         return 1;
-    close(inherited_result);
+    close(inherited_channel);
     if (video && (fchdir(root_fd) < 0 || chroot(".") < 0 || chdir("/") < 0))
         return 1;
     close(root_fd);
@@ -152,9 +163,23 @@ int main(int argc, char **argv)
     sigaction(SIGTERM, &action, NULL);
     signal(SIGPIPE, SIG_IGN);
     umask(0077);
-    int value = toss_byte(video, "/usr/bin/ffmpeg");
-    if (value < 0)
-        return 1;
-    unsigned char byte = (unsigned char)value;
-    return write(result_fd, &byte, sizeof(byte)) == sizeof(byte) ? 0 : 1;
+    while (!stopping) {
+        unsigned char request;
+        ssize_t length = recv(channel, &request, sizeof(request), MSG_TRUNC);
+        if (length == 0)
+            break;
+        if (length < 0 && errno == EINTR)
+            continue;
+        if (length != sizeof(request) || request != COINTOSS_REQUEST)
+            return 1;
+
+        int value = toss_byte(video, "/usr/bin/ffmpeg");
+        struct cointoss_reply reply = {
+            .status = value < 0 ? COINTOSS_FAILED : COINTOSS_OK,
+            .value = value < 0 ? 0 : (unsigned char)value,
+        };
+        if (send(channel, &reply, sizeof(reply), MSG_NOSIGNAL) != sizeof(reply))
+            return 1;
+    }
+    return 0;
 }

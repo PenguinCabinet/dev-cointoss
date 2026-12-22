@@ -5,29 +5,44 @@
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/net.h>
 #include <linux/sched/signal.h>
+#include <linux/semaphore.h>
 #include <linux/shmem_fs.h>
+#include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/umh.h>
+#include <net/net_namespace.h>
+
+#include "worker_protocol.h"
 
 extern const unsigned char cointoss_worker_start[], cointoss_worker_end[];
 
-static DEFINE_MUTEX(reader_lock);
+/* Readable by unprivileged users; limit how many open files may hold helpers. */
+static DEFINE_SEMAPHORE(worker_slots, 32);
 static struct file *worker_image;
 static struct file *install_root;
 static struct miscdevice video_device;
 
 struct toss_request {
-	struct file *result;
+	struct file *channel;
 	char executable[32];
 	char root_fd[12];
-	char result_fd[12];
+	char channel_fd[12];
+};
+
+struct toss_reader {
+	struct mutex lock;
+	struct socket *channel;
+	bool video;
+	bool awaiting_reply;
+	bool disconnected;
 };
 
 static int prepare_worker(struct subprocess_info *info, struct cred *cred)
 {
 	struct toss_request *request = info->data;
-	int image_fd, root_fd, result_fd;
+	int image_fd, root_fd, channel_fd;
 
 	image_fd = get_unused_fd_flags(O_CLOEXEC);
 	if (image_fd < 0)
@@ -37,94 +52,199 @@ static int prepare_worker(struct subprocess_info *info, struct cred *cred)
 		put_unused_fd(image_fd);
 		return root_fd;
 	}
-	result_fd = get_unused_fd_flags(0);
-	if (result_fd < 0) {
+	channel_fd = get_unused_fd_flags(0);
+	if (channel_fd < 0) {
 		put_unused_fd(root_fd);
 		put_unused_fd(image_fd);
-		return result_fd;
+		return channel_fd;
 	}
 
 	fd_install(image_fd, get_file(worker_image));
 	fd_install(root_fd, get_file(install_root));
-	fd_install(result_fd, get_file(request->result));
+	fd_install(channel_fd, get_file(request->channel));
 	snprintf(request->executable, sizeof(request->executable),
 		 "/proc/self/fd/%d", image_fd);
 	snprintf(request->root_fd, sizeof(request->root_fd), "%d", root_fd);
-	snprintf(request->result_fd, sizeof(request->result_fd), "%d", result_fd);
+	snprintf(request->channel_fd, sizeof(request->channel_fd), "%d", channel_fd);
 	return 0;
 }
 
-static int read_toss_byte(bool video)
+static int start_worker(struct toss_reader *reader)
 {
 	struct toss_request request = { .executable = "/proc/self/fd/0" };
-	char *argv[] = { "cointoss-worker", video ? "1" : "0",
-			 request.root_fd, request.result_fd, NULL };
+	char *argv[] = { "cointoss-worker", reader->video ? "1" : "0",
+			 request.root_fd, request.channel_fd, NULL };
 	char *envp[] = { "PATH=/usr/bin:/bin", "LANG=C", NULL };
 	struct subprocess_info *helper;
-	loff_t offset = 0;
-	unsigned char byte;
+	struct socket *local, *peer;
 	int error;
 
-	error = mutex_lock_interruptible(&reader_lock);
+	if (down_trylock(&worker_slots))
+		return -EBUSY;
+	error = sock_create_kern(&init_net, AF_UNIX, SOCK_SEQPACKET, 0, &local);
 	if (error)
-		return error;
-
-	request.result = shmem_file_setup("cointoss-result", 0, 0);
-	if (IS_ERR(request.result)) {
-		error = PTR_ERR(request.result);
-		goto unlock;
+		goto release_slot;
+	error = sock_create_kern(&init_net, AF_UNIX, SOCK_SEQPACKET, 0, &peer);
+	if (error)
+		goto close_local;
+	error = local->ops->socketpair(local, peer);
+	if (error) {
+		sock_release(peer);
+		goto close_local;
+	}
+	request.channel = sock_alloc_file(peer, 0, NULL);
+	if (IS_ERR(request.channel)) {
+		error = PTR_ERR(request.channel);
+		goto close_local;
 	}
 	helper = call_usermodehelper_setup(request.executable, argv, envp, GFP_KERNEL,
 					  prepare_worker, NULL, &request);
-	if (!helper) {
-		error = -ENOMEM;
-		goto close_result;
-	}
-
-	/* The helper owns the request until it exits; it never runs between reads. */
-	error = call_usermodehelper_exec(helper, UMH_WAIT_PROC);
+	error = helper ? call_usermodehelper_exec(helper, UMH_WAIT_EXEC) : -ENOMEM;
+	/* Close the peer before receiving, even if the worker already exited. */
+	__fput_sync(request.channel);
 	if (!error) {
-		ssize_t length = kernel_read(request.result, &byte, sizeof(byte), &offset);
-
-		error = length == sizeof(byte) ? byte : length < 0 ? (int)length : -EIO;
-	} else if (error > 0) {
-		error = -EIO;
+		reader->channel = local;
+		return 0;
 	}
 
-close_result:
-	fput(request.result);
-unlock:
-	mutex_unlock(&reader_lock);
+close_local:
+	sock_release(local);
+release_slot:
+	up(&worker_slots);
+	return error;
+}
+
+static int read_toss_byte(struct toss_reader *reader)
+{
+	unsigned char request = COINTOSS_REQUEST;
+	struct cointoss_reply reply;
+	struct msghdr message = { .msg_flags = MSG_NOSIGNAL };
+	struct kvec vector;
+	int length;
+
+	if (!reader->awaiting_reply) {
+		vector = (struct kvec){ .iov_base = &request, .iov_len = sizeof(request) };
+		length = kernel_sendmsg(reader->channel, &message, &vector, 1, sizeof(request));
+		if (length == -ERESTARTSYS || length == -EINTR)
+			return length;
+		if (length != sizeof(request))
+			goto disconnected;
+		reader->awaiting_reply = true;
+	}
+
+	/* A signal can interrupt read without canceling the submitted request. */
+	message = (struct msghdr){};
+	vector = (struct kvec){ .iov_base = &reply, .iov_len = sizeof(reply) };
+	length = kernel_recvmsg(reader->channel, &message, &vector, 1, sizeof(reply), 0);
+	if (length == -ERESTARTSYS || length == -EINTR)
+		return length;
+	reader->awaiting_reply = false;
+	if (length != sizeof(reply) || (message.msg_flags & MSG_TRUNC))
+		goto disconnected;
+	if (reply.status == COINTOSS_OK)
+		return reply.value;
+	if (reply.status == COINTOSS_FAILED)
+		return -EIO;
+
+disconnected:
+	sock_release(reader->channel);
+	reader->channel = NULL;
+	reader->disconnected = true;
+	up(&worker_slots);
+	return -EIO;
+}
+
+static int toss_open(struct inode *inode, struct file *file)
+{
+	struct toss_reader *reader = kzalloc(sizeof(*reader), GFP_KERNEL);
+	int error;
+
+	if (!reader)
+		return -ENOMEM;
+	error = stream_open(inode, file);
+	if (error) {
+		kfree(reader);
+		return error;
+	}
+	reader->video = file->private_data == &video_device;
+	mutex_init(&reader->lock);
+	file->private_data = reader;
+	return 0;
+}
+
+static int toss_release(struct inode *inode, struct file *file)
+{
+	struct toss_reader *reader = file->private_data;
+
+	if (reader->channel) {
+		sock_release(reader->channel);
+		up(&worker_slots);
+	}
+	kfree(reader);
+	return 0;
+}
+
+static int ensure_worker(struct toss_reader *reader)
+{
+	int error;
+
+	if (reader->disconnected)
+		return -EIO;
+	if (reader->channel)
+		return 0;
+	error = start_worker(reader);
+	/* A busy reader may retry when another file closes. */
+	if (error && error != -EBUSY)
+		reader->disconnected = true;
 	return error;
 }
 
 static ssize_t toss_read(struct file *file, char __user *buffer, size_t count,
 			 loff_t *offset)
 {
-	bool video = file->private_data == &video_device;
+	struct toss_reader *reader = file->private_data;
 	size_t done = 0;
+	int error;
 
-	if (count && (file->f_flags & O_NONBLOCK))
+	if (!count)
+		return 0;
+	if (file->f_flags & O_NONBLOCK)
 		return -EAGAIN;
+
+	error = mutex_lock_interruptible(&reader->lock);
+	if (error)
+		return error;
+	error = ensure_worker(reader);
+	if (error)
+		goto unlock;
 
 	while (done < count) {
 		int value;
 
-		if (signal_pending(current))
-			return done ? (ssize_t)done : -ERESTARTSYS;
-		value = read_toss_byte(video);
-		if (value < 0)
-			return done ? (ssize_t)done : value;
-		if (put_user((unsigned char)value, buffer + done))
-			return done ? (ssize_t)done : -EFAULT;
+		if (signal_pending(current)) {
+			error = -ERESTARTSYS;
+			break;
+		}
+		value = read_toss_byte(reader);
+		if (value < 0) {
+			error = value;
+			break;
+		}
+		if (put_user((unsigned char)value, buffer + done)) {
+			error = -EFAULT;
+			break;
+		}
 		done++;
 	}
-	return done;
+unlock:
+	mutex_unlock(&reader->lock);
+	return done ? (ssize_t)done : error;
 }
 
 static const struct file_operations toss_fops = {
 	.owner = THIS_MODULE,
-	.open = stream_open,
+	.open = toss_open,
+	.release = toss_release,
 	.read = toss_read,
 };
 
