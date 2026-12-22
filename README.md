@@ -1,6 +1,6 @@
 # /dev/cointoss
 
-![cointoss.png](/img/cointoss.png)
+![Coin toss simulation demo](img/cointoss.gif)
 
 A Linux device that generates random numbers by simulating coin tosses with the Bullet physics engine without a GUI.
 
