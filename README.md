@@ -10,11 +10,10 @@ A device that generates random numbers by performing an actual coin toss using a
 ## Build
 
 ```bash
-sudo dnf install gcc make
+sudo dnf install gcc make glibc-static
 sudo dnf install ffmpeg-free  # Only needed for MP4 output
 make KDIR=/path/to/prepared/kernel/build
 sudo insmod ./cointoss.ko
-sudo ./cointoss-worker
 ```
 ## Usage
 ```bash

@@ -12,18 +12,15 @@ C の剛体シミュレーションで、打ち出し、回転、重力、地面
 ## Fedora WSL でビルド・起動
 
 ```bash
-sudo dnf install gcc make
+sudo dnf install gcc make glibc-static
 sudo dnf install ffmpeg-free  # 動画デバイスを使う場合
 make KDIR=/path/to/prepared/kernel/build
 sudo insmod ./cointoss.ko
-sudo ./cointoss-worker
 ```
 
 `KDIR` には実行中のカーネルと一致するビルドツリーを指定します。既定値は `/lib/modules/$(uname -r)/build` です。WSL でこのパスがない場合は、Microsoft の [WSL2-Linux-Kernel](https://github.com/microsoft/WSL2-Linux-Kernel) の一致するタグ、`/proc/config.gz` の設定、`/proc/version` に記載されるバージョンのコンパイラを使います。`CONFIG_MODVERSIONS=y` の環境では、`modules_prepare` に加えてカーネルのビルドで生成される `Module.symvers` が必要です。
 
-システム既定以外の FFmpeg は `./cointoss-worker --ffmpeg /path/to/ffmpeg` で指定できます。通常デバイスには FFmpeg も不要です。Python 版のワーカーが起動している場合は停止し、C 版に切り替えてください。
-
-ワーカーを共有ライブラリなしで配布する場合は、Fedora で `sudo dnf install glibc-static` を実行し、`make -B cointoss-worker LDFLAGS=-static` で静的リンクできます。カーネルモジュールは配布先のカーネルに合わせる必要があります。
+`insmod` 後すぐに読み取れます。静的リンクした C ワーカーとメッシュは `cointoss.ko` に同梱されます。ワーカーは1バイト分の読み取り時だけ起動し、その処理が終わると終了します。別途起動やインストールは不要です。実行環境には `/proc` とカーネルのユーザーモードヘルパー機能が必要です。動画出力では `insmod` を実行した環境の `/usr/bin/ffmpeg` を使い、同じ環境の `/var/log/cointoss/` に保存します。通常デバイスには FFmpeg は不要です。
 
 別のターミナルで読み取りを確認します。
 
@@ -33,4 +30,4 @@ sudo head -c 1 /dev/cointoss-with-video | od -An -tx1
 sudo ls -lt /var/log/cointoss/
 ```
 
-動画付きの読み取りはレンダリングが終わるまで待機します。ワーカー未起動時や処理失敗時には読み取りエラーが返ります。終了するにはワーカーを `Ctrl+C` で停止してから `sudo rmmod cointoss` を実行します。
+動画付きの読み取りはレンダリングが終わるまで待機し、処理失敗時には読み取りエラーを返します。使い終わったらデバイスを閉じ、`sudo rmmod cointoss` でアンロードできます。旧版から更新する場合は、旧ワーカーが起動していれば停止し、旧モジュールをアンロードしてから新しい `.ko` を読み込んでください。

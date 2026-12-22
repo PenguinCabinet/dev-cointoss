@@ -1,8 +1,10 @@
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "simulation.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -13,7 +15,7 @@
 #include <unistd.h>
 
 #define LOG_DIR "/var/log/cointoss"
-enum { TOSSES = 8, FAILED = 256, PATH_SIZE = 128 };
+enum { TOSSES = 8, PATH_SIZE = 128 };
 static volatile sig_atomic_t stopping;
 
 static void stop_worker(int signal_number)
@@ -107,51 +109,52 @@ static int toss_byte(int video, const char *encoder)
     return value;
 }
 
+static int descriptor(const char *text)
+{
+    char *end;
+    errno = 0;
+    long fd = strtol(text, &end, 10);
+    return errno || end == text || *end || fd < 0 || fd > INT_MAX ? -1 : (int)fd;
+}
+
 int main(int argc, char **argv)
 {
-    const char *encoder = "ffmpeg";
-    if (argc == 3 && strcmp(argv[1], "--ffmpeg") == 0) {
-        encoder = argv[2];
-    } else if (argc != 1) {
-        fprintf(stderr, "Usage: %s [--ffmpeg EXECUTABLE]\n", argv[0]);
+    if (argc != 4 || (strcmp(argv[1], "0") && strcmp(argv[1], "1")))
         return 2;
-    }
 
+    int video = argv[1][0] == '1';
+    int root_fd = descriptor(argv[2]), inherited_result = descriptor(argv[3]);
+    if (root_fd < 0 || inherited_result < 0 || root_fd == inherited_result)
+        return 2;
+    int result_fd = fcntl(inherited_result, F_DUPFD_CLOEXEC, 3);
+    if (result_fd < 0)
+        return 1;
+    close(inherited_result);
+    if (video && (fchdir(root_fd) < 0 || chroot(".") < 0 || chdir("/") < 0))
+        return 1;
+    close(root_fd);
+
+    /* Kernel-started processes have no terminal; give FFmpeg harmless standard fds. */
+    if (video) {
+        int null = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (null < 0)
+            return 1;
+        for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++) {
+            if (dup2(null, fd) < 0 || fcntl(fd, F_SETFD, 0) < 0)
+                return 1;
+        }
+        if (null > STDERR_FILENO)
+            close(null);
+    }
     struct sigaction action = {.sa_handler = stop_worker};
     sigemptyset(&action.sa_mask);
     sigaction(SIGINT, &action, NULL);
     sigaction(SIGTERM, &action, NULL);
     signal(SIGPIPE, SIG_IGN);
     umask(0077);
-    int fd = open("/dev/cointoss-worker", O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        perror("/dev/cointoss-worker");
+    int value = toss_byte(video, "/usr/bin/ffmpeg");
+    if (value < 0)
         return 1;
-    }
-
-    int exit_status = 0;
-    while (!stopping) {
-        uint32_t packet[2];
-        ssize_t length = read(fd, packet, sizeof(packet));
-        if (length < 0 && errno == EINTR)
-            continue;
-        if (length != (ssize_t)sizeof(packet)) {
-            if (length >= 0)
-                errno = EPROTO;
-            perror("cointoss worker read");
-            exit_status = 1;
-            break;
-        }
-        int value = toss_byte(packet[1] != 0, encoder);
-        if (value < 0 && !stopping)
-            fprintf(stderr, "cointoss request %u: %s\n", packet[0], strerror(errno));
-        packet[1] = value < 0 ? FAILED : (uint32_t)value;
-        if (write(fd, packet, sizeof(packet)) != (ssize_t)sizeof(packet)) {
-            perror("cointoss worker write");
-            exit_status = 1;
-            break;
-        }
-    }
-    close(fd);
-    return exit_status;
+    unsigned char byte = (unsigned char)value;
+    return write(result_fd, &byte, sizeof(byte)) == sizeof(byte) ? 0 : 1;
 }
