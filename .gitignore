@@ -56,6 +56,7 @@ Mkfile.old
 # Local build output
 /toss-physics
 /cointoss-worker
+/cointoss-launcher
 
 # Python bytecode
 __pycache__/

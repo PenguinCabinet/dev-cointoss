@@ -2,7 +2,7 @@
 
 ![cointoss.png](/img/cointoss.png)
 
-A Linux device that generates random numbers by performing an actual coin toss using a physics simulation in a headless instance of Bullet.
+A Linux device that generates random numbers by simulating coin tosses with the Bullet physics engine without a GUI.
 
 | Device | Action |
 | --- | --- |
@@ -12,11 +12,16 @@ A Linux device that generates random numbers by performing an actual coin toss u
 ## Build
 
 ```bash
-sudo dnf install gcc make glibc-static
+sudo dnf install gcc gcc-c++ make pkgconf-pkg-config glibc-static bullet-devel \
+  "kernel-devel-$(uname -r)"
 sudo dnf install ffmpeg-free  # Only needed for MP4 output
-make KDIR=/path/to/prepared/kernel/build
+
+make
 sudo insmod ./cointoss.ko
 ```
+
+[Fedora on WSL build steps](docs/README.md#fedora-wsl-でビルド起動)
+
 ## Usage
 ```bash
 head -c 16 /dev/cointoss | od -An -tx1

@@ -17,9 +17,11 @@
 #include "worker_protocol.h"
 
 extern const unsigned char cointoss_worker_start[], cointoss_worker_end[];
+extern const unsigned char cointoss_launcher_start[], cointoss_launcher_end[];
 
 /* Readable by unprivileged users; limit how many open files may hold helpers. */
 static DEFINE_SEMAPHORE(worker_slots, 32);
+static struct file *launcher_image;
 static struct file *worker_image;
 static struct file *install_root;
 static struct miscdevice video_device;
@@ -28,6 +30,7 @@ struct toss_request {
 	struct file *channel;
 	char executable[32];
 	char root_fd[12];
+	char worker_fd[12];
 	char channel_fd[12];
 };
 
@@ -42,38 +45,36 @@ struct toss_reader {
 static int prepare_worker(struct subprocess_info *info, struct cred *cred)
 {
 	struct toss_request *request = info->data;
-	int image_fd, root_fd, channel_fd;
+	struct file *files[] = { launcher_image, install_root, worker_image, request->channel };
+	int fd[ARRAY_SIZE(files)];
+	size_t i;
 
-	image_fd = get_unused_fd_flags(O_CLOEXEC);
-	if (image_fd < 0)
-		return image_fd;
-	root_fd = get_unused_fd_flags(0);
-	if (root_fd < 0) {
-		put_unused_fd(image_fd);
-		return root_fd;
-	}
-	channel_fd = get_unused_fd_flags(0);
-	if (channel_fd < 0) {
-		put_unused_fd(root_fd);
-		put_unused_fd(image_fd);
-		return channel_fd;
-	}
+	for (i = 0; i < ARRAY_SIZE(files); i++) {
+		fd[i] = get_unused_fd_flags(i == 0 ? O_CLOEXEC : 0);
+		if (fd[i] < 0) {
+			int error = fd[i];
 
-	fd_install(image_fd, get_file(worker_image));
-	fd_install(root_fd, get_file(install_root));
-	fd_install(channel_fd, get_file(request->channel));
+			while (i)
+				put_unused_fd(fd[--i]);
+			return error;
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(files); i++)
+		fd_install(fd[i], get_file(files[i]));
+
 	snprintf(request->executable, sizeof(request->executable),
-		 "/proc/self/fd/%d", image_fd);
-	snprintf(request->root_fd, sizeof(request->root_fd), "%d", root_fd);
-	snprintf(request->channel_fd, sizeof(request->channel_fd), "%d", channel_fd);
+		 "/proc/self/fd/%d", fd[0]);
+	snprintf(request->root_fd, sizeof(request->root_fd), "%d", fd[1]);
+	snprintf(request->worker_fd, sizeof(request->worker_fd), "%d", fd[2]);
+	snprintf(request->channel_fd, sizeof(request->channel_fd), "%d", fd[3]);
 	return 0;
 }
 
 static int start_worker(struct toss_reader *reader)
 {
 	struct toss_request request = { .executable = "/proc/self/fd/0" };
-	char *argv[] = { "cointoss-worker", reader->video ? "1" : "0",
-			 request.root_fd, request.channel_fd, NULL };
+	char *argv[] = { "cointoss-launcher", reader->video ? "1" : "0",
+			 request.root_fd, request.worker_fd, request.channel_fd, NULL };
 	char *envp[] = { "PATH=/usr/bin:/bin", "LANG=C", NULL };
 	struct subprocess_info *helper;
 	struct socket *local, *peer;
@@ -258,37 +259,41 @@ static struct miscdevice video_device = {
 	.fops = &toss_fops, .mode = 0400,
 };
 
-static int __init load_worker_image(void)
+static struct file *__init load_image(const char *name, const unsigned char *image,
+				      size_t size)
 {
-	struct file *writable;
+	struct file *writable, *executable;
 	loff_t offset = 0;
 	ssize_t length;
-	size_t size = cointoss_worker_end - cointoss_worker_start;
-
-	writable = shmem_file_setup("cointoss-worker", 0, 0);
+	writable = shmem_file_setup(name, 0, 0);
 	if (IS_ERR(writable))
-		return PTR_ERR(writable);
-	length = kernel_write(writable, cointoss_worker_start, size, &offset);
+		return writable;
+	length = kernel_write(writable, image, size, &offset);
 	if (length == size)
-		worker_image = dentry_open(&writable->f_path, O_RDONLY, current_cred());
-	fput(writable);
-
-	if (length < 0)
-		return length;
-	if (length != size)
-		return -EIO;
-	return PTR_ERR_OR_ZERO(worker_image);
+		executable = dentry_open(&writable->f_path, O_RDONLY, current_cred());
+	else
+		executable = ERR_PTR(length < 0 ? length : -EIO);
+	__fput_sync(writable);
+	return executable;
 }
 
 static int __init cointoss_init(void)
 {
 	struct path root;
-	int error = load_worker_image();
+	int error;
 
-	if (error)
-		return error;
+	launcher_image = load_image("cointoss-launcher", cointoss_launcher_start,
+				    cointoss_launcher_end - cointoss_launcher_start);
+	if (IS_ERR(launcher_image))
+		return PTR_ERR(launcher_image);
+	worker_image = load_image("cointoss-worker", cointoss_worker_start,
+				  cointoss_worker_end - cointoss_worker_start);
+	if (IS_ERR(worker_image)) {
+		error = PTR_ERR(worker_image);
+		goto close_launcher;
+	}
 
-	/* The loader's filesystem is the destination for the optional video logs. */
+	/* Resolve shared libraries and video logs in the loader's filesystem. */
 	get_fs_root(current->fs, &root);
 	install_root = dentry_open(&root, O_PATH | O_DIRECTORY, current_cred());
 	path_put(&root);
@@ -308,6 +313,8 @@ close_root:
 	fput(install_root);
 close_worker:
 	fput(worker_image);
+close_launcher:
+	fput(launcher_image);
 	return error;
 }
 
@@ -317,6 +324,7 @@ static void __exit cointoss_exit(void)
 	misc_deregister(&toss_device);
 	fput(install_root);
 	fput(worker_image);
+	fput(launcher_image);
 }
 
 module_init(cointoss_init);
