@@ -2,7 +2,7 @@
 
 ![cointoss.png](/img/cointoss.png)
 
-A device that generates random numbers by performing an actual coin toss using a physics simulation in a headless instance of Bullet.
+A Linux device that generates random numbers by performing an actual coin toss using a physics simulation in a headless instance of Bullet.
 
 | Device | Action |
 | --- | --- |
